@@ -9,7 +9,7 @@ from utils.cache import news_cache
 
 router = APIRouter(prefix="/api/news", tags=["News"])
 
-@router.get("/", response_model=NewsResponse)
+@router.get("", response_model=NewsResponse)
 async def get_all_news(
     category: Optional[str] = Query(None),
     source: Optional[str]   = Query(None),
