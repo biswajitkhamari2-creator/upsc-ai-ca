@@ -1,6 +1,8 @@
 import {
   createGateway,
   DEFAULT_MODEL,
+  createOllamaGateway,
+  OLLAMA_MODEL_NAME,
   UPSC_SYSTEM_PROMPT,
   getLovableAiGatewayResponseHeaders,
   getLovableAiGatewayRunId,
@@ -55,6 +57,7 @@ export const Route = createFileRoute("/api/mentor")({
           },
         }),
       POST: async ({ request }) => {
+        const requestId = crypto.randomUUID();
         let body: Body;
         try {
           body = (await request.json()) as Body;
@@ -70,37 +73,72 @@ export const Route = createFileRoute("/api/mentor")({
           return jsonError("Invalid mentor mode.", 400, "INVALID_MODE");
         }
 
+        console.log(`[Request ID: ${requestId}] Prompt received from frontend:`, JSON.stringify(messages));
+
         try {
           const initialRunId = getLovableAiGatewayRunId(request);
-          if (!process.env.GROQ_API_KEY?.trim() && !process.env.GEMINI_API_KEY?.trim()) {
-            return jsonError(
-              "AI Mentor is not configured: set GROQ_API_KEY (preferred) or GEMINI_API_KEY in project Secrets.",
-              503,
-              "AI_KEY_MISSING",
-            );
+          
+          // Force local Ollama for AI Mentor
+          const gateway = createOllamaGateway(initialRunId);
+          const model = gateway(OLLAMA_MODEL_NAME);
+
+          // Get the last user query to verify via Google search
+          const userMessages = messages.filter((m: any) => m.role === "user");
+          const lastQuery = userMessages[userMessages.length - 1]?.content || "";
+          let searchVerificationContext = "";
+          if (lastQuery) {
+            try {
+              const { searchWeb } = await import("@/lib/search.server");
+              searchVerificationContext = await searchWeb(lastQuery, 2);
+              console.log(`[Request ID: ${requestId}] Web search context for '${lastQuery}':`, searchVerificationContext);
+            } catch (err) {
+              console.error(`[Request ID: ${requestId}] Search verification failed:`, err);
+            }
           }
-          const gateway = createGateway(initialRunId);
-          const model = gateway(DEFAULT_MODEL);
+
+          const systemPrompt = `${UPSC_SYSTEM_PROMPT}\n\nMentor mode: ${MODE_NOTES[mode ?? "simple"]}\n\nTeach like an experienced UPSC mentor: anchor concepts in the syllabus, link to PYQs and current affairs, and end with a one-line takeaway whenever useful.\n\n${
+            searchVerificationContext 
+              ? `[Google Search Verification Context]\n${searchVerificationContext}\n\nStrict Rule: Use the verified facts/data from the search context above to ensure your answer is fully accurate and up-to-date. Keep the answer concise and highly educational.`
+              : ""
+          }`;
+
+          console.log(`[Request ID: ${requestId}] System prompt sent to Ollama:`, systemPrompt);
+          const formattedMessages = await convertToModelMessages(messages as UIMessage[]);
+          console.log(`[Request ID: ${requestId}] Messages sent to Ollama:`, JSON.stringify(formattedMessages));
+
           const result = streamText({
             model,
             maxRetries: 0,
-            system: `${UPSC_SYSTEM_PROMPT}\n\nMentor mode: ${MODE_NOTES[mode ?? "simple"]}\n\nTeach like an experienced UPSC mentor: anchor concepts in the syllabus, link to PYQs and current affairs, and end with a one-line takeaway whenever useful.`,
-            messages: await convertToModelMessages(messages as UIMessage[]),
+            system: systemPrompt,
+            messages: formattedMessages,
             onError: ({ error }) => {
-              console.error("[mentor stream]", error);
+              console.error(`[Request ID: ${requestId}] [mentor stream error]`, error);
             },
+            onChunk: ({ chunk }) => {
+              if (chunk.type === "text-delta" && chunk.textDelta) {
+                console.log(`[Request ID: ${requestId}] Raw Ollama chunk:`, JSON.stringify(chunk.textDelta));
+              }
+            }
           });
           const response = result.toUIMessageStreamResponse({
             originalMessages: messages as UIMessage[],
             headers: getLovableAiGatewayResponseHeaders(undefined, {
-              "cache-control": "no-store",
+              "cache-control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+              "pragma": "no-cache",
+              "expires": "0",
+              "X-Request-ID": requestId,
               ...(initialRunId ? { "X-Lovable-AIG-Run-ID": initialRunId } : {}),
             }),
             onError: mentorErrorMessage,
           });
-          return withLovableAiGatewayRunIdHeader(response, gateway, { "cache-control": "no-store" });
+          return withLovableAiGatewayRunIdHeader(response, gateway, { 
+            "cache-control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+            "pragma": "no-cache",
+            "expires": "0",
+            "X-Request-ID": requestId
+          });
         } catch (error) {
-          console.error("[mentor api]", error);
+          console.error(`[Request ID: ${requestId}] [mentor api error]`, error);
           return jsonError(mentorErrorMessage(error), 500);
         }
       },
